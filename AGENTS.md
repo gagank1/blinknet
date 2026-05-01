@@ -26,7 +26,7 @@ Use the local virtual environment when available:
 
 ```bash
 .venv/bin/python -m py_compile train.py model.py data.py
-.venv/bin/python train.py --epochs 0 --num_workers 0 --batch_size 8 --accelerator cpu
+.venv/bin/python train.py --epochs 0 --num_workers 0 --batch_size 8 --accelerator cpu --no_wandb
 ```
 
 Typical training command:
@@ -50,6 +50,10 @@ If `.venv` is unavailable, use the active Python environment after installing
 - Keep dataset, transform, split, sampler, and dataloader logic in `data.py`.
 - Keep orchestration, metrics, checkpointing, evaluation, and export behavior in
   `train.py`.
+- WandB is the default experiment tracker for training. Keep it optional via
+  `--no_wandb` / `--wandb_mode disabled`, and do not manually read or print API
+  keys.
+- Keep the `tqdm` progress bar optional via `--no_progress`.
 - Preserve the model input contract: normalized grayscale tensors shaped
   `N x 1 x 64 x 64`.
 - The model returns raw logits. Apply sigmoid outside the model for
@@ -91,7 +95,7 @@ Before handing off code changes, run:
 
 ```bash
 .venv/bin/python -m py_compile train.py model.py data.py
-.venv/bin/python train.py --epochs 0 --num_workers 0 --batch_size 8 --accelerator cpu
+.venv/bin/python train.py --epochs 0 --num_workers 0 --batch_size 8 --accelerator cpu --no_wandb
 ```
 
 If dataset behavior, transforms, cropping, metrics, or the training loop changed,
@@ -108,6 +112,7 @@ Do not edit or commit generated/local artifacts:
 - `.pytest_cache/`
 - `checkpoints/`
 - `artifacts/`
+- `wandb/`
 
 Avoid creating large exported assets unless the user asks for them.
 

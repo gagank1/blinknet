@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import logging
 import random
 from pathlib import Path
 from typing import Any
@@ -12,9 +13,22 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
+from tqdm.auto import tqdm
 
 from data import create_dataloaders
 from model import BlinkNetIR
+
+LOGGER = logging.getLogger("blinknet")
+
+
+class TqdmLoggingHandler(logging.StreamHandler):
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            message = self.format(record)
+            tqdm.write(message)
+            self.flush()
+        except Exception:
+            self.handleError(record)
 
 
 def binary_metrics_from_logits(
@@ -81,7 +95,13 @@ def train_one_epoch(
     pos_weight: torch.Tensor,
     threshold: float,
     gradient_clip_val: float,
-) -> tuple[float, dict[str, float]]:
+    epoch: int,
+    epochs: int,
+    global_step: int,
+    total_train_steps: int,
+    use_progress: bool,
+    wandb_run: Any | None,
+) -> tuple[float, dict[str, float], int]:
     model.train()
 
     total_loss = 0.0
@@ -89,7 +109,16 @@ def train_one_epoch(
     all_logits: list[torch.Tensor] = []
     all_targets: list[torch.Tensor] = []
 
-    for x, y in loader:
+    progress = tqdm(
+        loader,
+        total=len(loader),
+        desc=f"epoch {epoch:03d}/{epochs:03d}",
+        unit="batch",
+        disable=not use_progress,
+        leave=True,
+    )
+
+    for x, y in progress:
         x = x.to(device, non_blocking=True)
         x = x.to(memory_format=torch.channels_last)
         y = y.to(device, non_blocking=True).float().view(-1)
@@ -118,10 +147,37 @@ def train_one_epoch(
             optimizer.step()
 
         batch_size = x.size(0)
-        total_loss += loss.detach().float().item() * batch_size
+        step_loss = loss.detach().float().item()
+        total_loss += step_loss * batch_size
         total_examples += batch_size
         all_logits.append(logits.detach().float().cpu())
         all_targets.append(y.detach().float().cpu())
+
+        global_step += 1
+        running_loss = total_loss / max(1, total_examples)
+        lr = optimizer.param_groups[0]["lr"]
+
+        if use_progress:
+            progress.set_postfix(
+                {
+                    "loss": f"{step_loss:.4f}",
+                    "avg": f"{running_loss:.4f}",
+                    "lr": f"{lr:.2e}",
+                    "step": f"{global_step}/{total_train_steps}",
+                }
+            )
+
+        wandb_log(
+            wandb_run,
+            {
+                "train/step_loss": step_loss,
+                "train/running_loss": running_loss,
+                "train/lr": lr,
+                "train/epoch": epoch,
+                "global_step": global_step,
+            },
+            step=global_step,
+        )
 
     avg_loss = total_loss / max(1, total_examples)
     metrics = binary_metrics_from_logits(
@@ -129,7 +185,7 @@ def train_one_epoch(
         torch.cat(all_targets),
         threshold=threshold,
     )
-    return avg_loss, metrics
+    return avg_loss, metrics, global_step
 
 
 @torch.inference_mode()
@@ -192,7 +248,7 @@ def export_onnx(model: nn.Module, out_path: Path, img_size: int) -> None:
         do_constant_folding=True,
     )
 
-    print(f"[export] FP32 ONNX written to: {out_path}")
+    LOGGER.info("[export] FP32 ONNX written to: %s", out_path)
 
 
 class CalibrationReader:
@@ -244,9 +300,12 @@ def quantize_onnx_static(
             skip_optimization=False,
         )
         model_for_quant = preprocessed
-        print(f"[quant] preprocessed ONNX written to: {preprocessed}")
+        LOGGER.info("[quant] preprocessed ONNX written to: %s", preprocessed)
     except Exception as exc:
-        print(f"[quant] quant_pre_process failed; quantizing raw model. Error: {exc}")
+        LOGGER.warning(
+            "[quant] quant_pre_process failed; quantizing raw model. Error: %s",
+            exc,
+        )
         model_for_quant = fp32_path
 
     reader = CalibrationReader(
@@ -264,7 +323,7 @@ def quantize_onnx_static(
         per_channel=True,
     )
 
-    print(f"[quant] INT8 QDQ ONNX written to: {int8_path}")
+    LOGGER.info("[quant] INT8 QDQ ONNX written to: %s", int8_path)
 
 
 def parse_args() -> argparse.Namespace:
@@ -319,121 +378,168 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--quantize_int8", action="store_true")
     parser.add_argument("--int8_out", default="artifacts/blink_int8_qdq.onnx")
     parser.add_argument("--calibration_samples", type=int, default=1024)
+    parser.add_argument("--log_level", default="INFO")
+    parser.add_argument("--no_progress", action="store_true")
+    parser.add_argument(
+        "--wandb_mode",
+        choices=["online", "offline", "disabled"],
+        default="online",
+    )
+    parser.add_argument("--wandb_project", default="blinknet")
+    parser.add_argument("--wandb_entity", default=None)
+    parser.add_argument("--wandb_run_name", default=None)
+    parser.add_argument("--no_wandb", action="store_true")
 
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    setup_logging(args)
     set_seed(args.seed)
     torch.set_float32_matmul_precision("medium")
 
     device = resolve_device(args.accelerator)
     precision = resolve_precision(args.precision, device)
     pin_memory = device.type == "cuda"
+    wandb_run = None
 
-    print(f"[setup] device={device} precision={precision}")
-    loaders = create_dataloaders(
-        data_root=args.data_root,
-        img_size=args.img_size,
-        batch_size=args.batch_size,
-        num_workers=args.num_workers,
-        dataset_format=args.dataset_format,
-        balanced_sampler=not args.no_balanced_sampler,
-        val_fraction=args.val_fraction,
-        test_fraction=args.test_fraction,
-        seed=args.seed,
-        imagefolder_open_class=args.open_class,
-        imagefolder_closed_class=args.closed_class,
-        mlodawski_open_label=args.mlodawski_open_label,
-        mlodawski_closed_label=args.mlodawski_closed_label,
-        mlodawski_crop_scale=args.mlodawski_crop_scale,
-        pin_memory=pin_memory,
-    )
-    print(
-        "[data] "
-        f"format={loaders.dataset_format} "
-        f"train={len(loaders.train_dataset)} "
-        f"val={len(loaders.val_dataset)} "
-        f"test={len(loaders.test_dataset) if loaders.test_dataset is not None else 0}"
-    )
-
-    model = BlinkNetIR(attention=args.attention, expand=args.expand)
-    model.to(device)
-    model.to(memory_format=torch.channels_last)
-
-    if args.ckpt:
-        load_checkpoint(model, Path(args.ckpt), device)
-
-    pos_weight = torch.tensor([args.pos_weight], dtype=torch.float32, device=device)
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=args.lr,
-        weight_decay=args.weight_decay,
-    )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer,
-        T_max=max(1, args.epochs),
-    )
-    scaler = torch.amp.GradScaler(
-        "cuda",
-        enabled=(device.type == "cuda" and precision == "16-mixed"),
-    )
-
-    best_path: Path | None = None
-    if not args.ckpt and args.epochs > 0:
-        best_path = train(
-            model=model,
-            loaders=loaders,
-            optimizer=optimizer,
-            scheduler=scheduler,
-            scaler=scaler,
-            device=device,
-            precision=precision,
-            pos_weight=pos_weight,
-            threshold=args.threshold,
-            gradient_clip_val=args.gradient_clip_val,
-            epochs=args.epochs,
-            checkpoint_dir=Path(args.checkpoint_dir),
-            args=vars(args),
+    try:
+        LOGGER.info("[setup] device=%s precision=%s", device, precision)
+        loaders = create_dataloaders(
+            data_root=args.data_root,
+            img_size=args.img_size,
+            batch_size=args.batch_size,
+            num_workers=args.num_workers,
+            dataset_format=args.dataset_format,
+            balanced_sampler=not args.no_balanced_sampler,
+            val_fraction=args.val_fraction,
+            test_fraction=args.test_fraction,
+            seed=args.seed,
+            imagefolder_open_class=args.open_class,
+            imagefolder_closed_class=args.closed_class,
+            mlodawski_open_label=args.mlodawski_open_label,
+            mlodawski_closed_label=args.mlodawski_closed_label,
+            mlodawski_crop_scale=args.mlodawski_crop_scale,
+            pin_memory=pin_memory,
+        )
+        LOGGER.info(
+            "[data] format=%s train=%d val=%d test=%d",
+            loaders.dataset_format,
+            len(loaders.train_dataset),
+            len(loaders.val_dataset),
+            len(loaders.test_dataset) if loaders.test_dataset is not None else 0,
         )
 
-        if best_path is not None:
-            print(f"[train] loading best checkpoint: {best_path}")
-            load_checkpoint(model, best_path, device)
+        wandb_run = init_wandb(args, loaders, device, precision)
 
-    if loaders.test is not None:
-        test_loss, test_metrics, test_best_f1, test_best_th = evaluate(
-            model=model,
-            loader=loaders.test,
-            device=device,
-            precision=precision,
-            pos_weight=pos_weight,
-            threshold=args.threshold,
+        model = BlinkNetIR(attention=args.attention, expand=args.expand)
+        model.to(device)
+        model.to(memory_format=torch.channels_last)
+
+        if args.ckpt:
+            load_checkpoint(model, Path(args.ckpt), device)
+
+        pos_weight = torch.tensor([args.pos_weight], dtype=torch.float32, device=device)
+        optimizer = torch.optim.AdamW(
+            model.parameters(),
+            lr=args.lr,
+            weight_decay=args.weight_decay,
         )
-        print(
-            "[test] "
-            f"loss={test_loss:.4f} "
-            f"acc={test_metrics['acc']:.4f} "
-            f"f1_closed={test_metrics['f1_closed']:.4f} "
-            f"ap_closed={test_metrics['ap_closed']:.4f} "
-            f"best_f1={test_best_f1:.4f} "
-            f"best_threshold={test_best_th:.2f}"
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=max(1, args.epochs),
+        )
+        scaler = torch.amp.GradScaler(
+            "cuda",
+            enabled=(device.type == "cuda" and precision == "16-mixed"),
         )
 
-    if args.export_onnx:
-        export_path = Path(args.export_onnx)
-        export_onnx(model, export_path, args.img_size)
-
-        if args.quantize_int8:
-            quantize_onnx_static(
-                fp32_path=export_path,
-                int8_path=Path(args.int8_out),
-                calibration_dataset=loaders.val_dataset,
-                calibration_samples=args.calibration_samples,
+        best_path: Path | None = None
+        best_metric = -1.0
+        best_epoch = None
+        global_step = 0
+        if not args.ckpt and args.epochs > 0:
+            best_path, best_metric, best_epoch, global_step = train(
+                model=model,
+                loaders=loaders,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                scaler=scaler,
+                device=device,
+                precision=precision,
+                pos_weight=pos_weight,
+                threshold=args.threshold,
+                gradient_clip_val=args.gradient_clip_val,
+                epochs=args.epochs,
+                checkpoint_dir=Path(args.checkpoint_dir),
+                args=vars(args),
+                use_progress=not args.no_progress,
+                wandb_run=wandb_run,
             )
-    elif args.quantize_int8:
-        raise ValueError("--quantize_int8 requires --export_onnx")
+
+            if best_path is not None:
+                LOGGER.info("[train] loading best checkpoint: %s", best_path)
+                load_checkpoint(model, best_path, device)
+                log_best_checkpoint_artifact(
+                    wandb_run,
+                    best_path,
+                    best_metric,
+                    best_epoch,
+                )
+
+        if loaders.test is not None:
+            test_loss, test_metrics, test_best_f1, test_best_th = evaluate(
+                model=model,
+                loader=loaders.test,
+                device=device,
+                precision=precision,
+                pos_weight=pos_weight,
+                threshold=args.threshold,
+            )
+            LOGGER.info(
+                "[test] loss=%.4f acc=%.4f precision_closed=%.4f "
+                "recall_closed=%.4f f1_closed=%.4f ap_closed=%.4f "
+                "best_f1=%.4f best_threshold=%.2f",
+                test_loss,
+                test_metrics["acc"],
+                test_metrics["precision_closed"],
+                test_metrics["recall_closed"],
+                test_metrics["f1_closed"],
+                test_metrics["ap_closed"],
+                test_best_f1,
+                test_best_th,
+            )
+            wandb_log(
+                wandb_run,
+                {
+                    "test/loss": test_loss,
+                    "test/acc": test_metrics["acc"],
+                    "test/precision_closed": test_metrics["precision_closed"],
+                    "test/recall_closed": test_metrics["recall_closed"],
+                    "test/f1_closed": test_metrics["f1_closed"],
+                    "test/ap_closed": test_metrics["ap_closed"],
+                    "test/best_f1": test_best_f1,
+                    "test/best_threshold": test_best_th,
+                },
+                step=global_step,
+            )
+
+        if args.export_onnx:
+            export_path = Path(args.export_onnx)
+            export_onnx(model, export_path, args.img_size)
+
+            if args.quantize_int8:
+                quantize_onnx_static(
+                    fp32_path=export_path,
+                    int8_path=Path(args.int8_out),
+                    calibration_dataset=loaders.val_dataset,
+                    calibration_samples=args.calibration_samples,
+                )
+        elif args.quantize_int8:
+            raise ValueError("--quantize_int8 requires --export_onnx")
+    finally:
+        finish_wandb(wandb_run)
 
 
 def train(
@@ -450,14 +556,19 @@ def train(
     epochs: int,
     checkpoint_dir: Path,
     args: dict[str, Any],
-) -> Path | None:
+    use_progress: bool,
+    wandb_run: Any | None,
+) -> tuple[Path | None, float, int | None, int]:
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
     best_f1 = -1.0
     best_path: Path | None = None
+    best_epoch: int | None = None
+    global_step = 0
+    total_train_steps = len(loaders.train) * epochs
 
     for epoch in range(1, epochs + 1):
-        train_loss, train_metrics = train_one_epoch(
+        train_loss, train_metrics, global_step = train_one_epoch(
             model=model,
             loader=loaders.train,
             optimizer=optimizer,
@@ -467,6 +578,12 @@ def train(
             pos_weight=pos_weight,
             threshold=threshold,
             gradient_clip_val=gradient_clip_val,
+            epoch=epoch,
+            epochs=epochs,
+            global_step=global_step,
+            total_train_steps=total_train_steps,
+            use_progress=use_progress,
+            wandb_run=wandb_run,
         )
         val_loss, val_metrics, val_best_f1, val_best_th = evaluate(
             model=model,
@@ -479,21 +596,46 @@ def train(
         scheduler.step()
 
         lr = optimizer.param_groups[0]["lr"]
-        print(
-            f"[epoch {epoch:03d}/{epochs:03d}] "
-            f"lr={lr:.6g} "
-            f"train_loss={train_loss:.4f} "
-            f"train_f1_closed={train_metrics['f1_closed']:.4f} "
-            f"val_loss={val_loss:.4f} "
-            f"val_acc={val_metrics['acc']:.4f} "
-            f"val_f1_closed={val_metrics['f1_closed']:.4f} "
-            f"val_ap_closed={val_metrics['ap_closed']:.4f} "
-            f"val_best_f1={val_best_f1:.4f} "
-            f"val_best_threshold={val_best_th:.2f}"
+        LOGGER.info(
+            "[epoch %03d/%03d] lr=%.6g train_loss=%.4f "
+            "train_acc=%.4f train_f1_closed=%.4f val_loss=%.4f "
+            "val_acc=%.4f val_f1_closed=%.4f val_ap_closed=%.4f "
+            "val_best_f1=%.4f val_best_threshold=%.2f",
+            epoch,
+            epochs,
+            lr,
+            train_loss,
+            train_metrics["acc"],
+            train_metrics["f1_closed"],
+            val_loss,
+            val_metrics["acc"],
+            val_metrics["f1_closed"],
+            val_metrics["ap_closed"],
+            val_best_f1,
+            val_best_th,
+        )
+        wandb_log(
+            wandb_run,
+            {
+                "train/loss": train_loss,
+                "train/acc": train_metrics["acc"],
+                "train/f1_closed": train_metrics["f1_closed"],
+                "val/loss": val_loss,
+                "val/acc": val_metrics["acc"],
+                "val/f1_closed": val_metrics["f1_closed"],
+                "val/ap_closed": val_metrics["ap_closed"],
+                "val/best_f1": val_best_f1,
+                "val/best_threshold": val_best_th,
+                "train/lr": lr,
+                "train/epoch": epoch,
+                "global_step": global_step,
+            },
+            step=global_step,
         )
 
         if val_best_f1 > best_f1:
             best_f1 = val_best_f1
+            best_epoch = epoch
             best_path = checkpoint_dir / f"blink-epoch{epoch:03d}-val_best_f1{best_f1:.4f}.pt"
             save_checkpoint(
                 path=best_path,
@@ -504,9 +646,9 @@ def train(
                 best_metric=best_f1,
                 args=args,
             )
-            print(f"[checkpoint] saved {best_path}")
+            LOGGER.info("[checkpoint] saved %s", best_path)
 
-    return best_path
+    return best_path, best_f1, best_epoch, global_step
 
 
 def save_checkpoint(
@@ -543,7 +685,133 @@ def load_checkpoint(model: nn.Module, path: Path, device: torch.device) -> None:
         }
 
     model.load_state_dict(state_dict)
-    print(f"[checkpoint] loaded {path}")
+    LOGGER.info("[checkpoint] loaded %s", path)
+
+
+def setup_logging(args: argparse.Namespace) -> None:
+    log_level = getattr(logging, str(args.log_level).upper(), None)
+    if not isinstance(log_level, int):
+        raise ValueError(f"Unknown log level: {args.log_level}")
+
+    handler = TqdmLoggingHandler()
+    handler.setFormatter(
+        logging.Formatter(
+            fmt="%(asctime)s %(levelname)s %(message)s",
+            datefmt="%H:%M:%S",
+        )
+    )
+
+    root = logging.getLogger()
+    root.handlers.clear()
+    root.setLevel(log_level)
+    root.addHandler(handler)
+    LOGGER.setLevel(log_level)
+
+    for noisy_logger in (
+        "datasets",
+        "fsspec",
+        "huggingface_hub",
+        "httpx",
+        "urllib3",
+    ):
+        logging.getLogger(noisy_logger).setLevel(logging.WARNING)
+
+
+def init_wandb(
+    args: argparse.Namespace,
+    loaders: Any,
+    device: torch.device,
+    precision: str,
+) -> Any | None:
+    mode = "disabled" if args.no_wandb else args.wandb_mode
+    if mode == "disabled":
+        LOGGER.info("[wandb] disabled")
+        return None
+
+    try:
+        import wandb
+    except ImportError as exc:
+        raise RuntimeError(
+            "wandb is required unless --no_wandb or --wandb_mode disabled is used"
+        ) from exc
+
+    config = vars(args).copy()
+    config.update(
+        {
+            "dataset_format_resolved": loaders.dataset_format,
+            "train_examples": len(loaders.train_dataset),
+            "val_examples": len(loaders.val_dataset),
+            "test_examples": (
+                len(loaders.test_dataset)
+                if loaders.test_dataset is not None
+                else 0
+            ),
+            "device": str(device),
+            "precision_resolved": precision,
+        }
+    )
+
+    try:
+        run = wandb.init(
+            project=args.wandb_project,
+            entity=args.wandb_entity,
+            name=args.wandb_run_name,
+            mode=mode,
+            config=config,
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            "wandb initialization failed. Check your WandB login/API key, or "
+            "run with --no_wandb / --wandb_mode disabled."
+        ) from exc
+
+    LOGGER.info(
+        "[wandb] initialized project=%s mode=%s run=%s",
+        args.wandb_project,
+        mode,
+        getattr(run, "name", None),
+    )
+    return run
+
+
+def wandb_log(run: Any | None, metrics: dict[str, Any], step: int | None = None) -> None:
+    if run is None:
+        return
+    run.log(metrics, step=step)
+
+
+def finish_wandb(run: Any | None) -> None:
+    if run is None:
+        return
+    run.finish()
+
+
+def log_best_checkpoint_artifact(
+    run: Any | None,
+    best_path: Path | None,
+    best_metric: float,
+    best_epoch: int | None,
+) -> None:
+    if run is None or best_path is None:
+        return
+    if not best_path.exists():
+        LOGGER.warning("[wandb] best checkpoint missing, skipping artifact: %s", best_path)
+        return
+
+    import wandb
+
+    artifact = wandb.Artifact(
+        name="blinknet-best-checkpoint",
+        type="model",
+        metadata={
+            "best_metric": best_metric,
+            "best_epoch": best_epoch,
+            "checkpoint_path": str(best_path),
+        },
+    )
+    artifact.add_file(str(best_path))
+    run.log_artifact(artifact)
+    LOGGER.info("[wandb] logged best checkpoint artifact: %s", best_path)
 
 
 def resolve_device(accelerator: str) -> torch.device:

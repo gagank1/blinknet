@@ -50,6 +50,29 @@ python train.py \
 The script automatically uses MPS, CUDA, or CPU unless `--accelerator` is set.
 Checkpoints are written to `checkpoints/`.
 
+Training logs to the console with Python logging and shows a per-epoch `tqdm`
+progress bar with the current batch step, total training steps, current loss,
+running loss, and learning rate. WandB is enabled by default with project
+`blinknet`; it uses your existing WandB login or environment variables.
+
+Disable WandB for local smoke tests:
+
+```bash
+python train.py --no_wandb
+```
+
+Run WandB offline or choose a custom run name:
+
+```bash
+python train.py --wandb_mode offline --wandb_run_name local-debug
+```
+
+Disable the progress bar when capturing logs:
+
+```bash
+python train.py --no_progress
+```
+
 To keep a separate test split, set `--test_fraction`, for example:
 
 ```bash
@@ -62,14 +85,14 @@ Compile the Python files and run a quick loader smoke test without training:
 
 ```bash
 python -m py_compile train.py model.py data.py
-python train.py --epochs 0 --num_workers 0 --batch_size 8 --accelerator cpu
+python train.py --epochs 0 --num_workers 0 --batch_size 8 --accelerator cpu --no_wandb
 ```
 
 For a tiny end-to-end training check, run a short CPU pass with a small batch.
 Use a full run only when you are ready to spend the time over the whole dataset.
 
 ```bash
-python train.py --epochs 1 --batch_size 32 --num_workers 0 --accelerator cpu
+python train.py --epochs 1 --batch_size 32 --num_workers 0 --accelerator cpu --no_wandb
 ```
 
 ## Export
