@@ -1,0 +1,9 @@
+torch
+torchvision
+torchao
+transformers
+datasets
+timm
+opencv-python
+wandb
+pyarrow
