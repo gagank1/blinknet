@@ -59,6 +59,9 @@ If `.venv` is unavailable, use the active Python environment after installing
 - Keep the `tqdm` progress bar optional via `--no_progress`.
 - Default precision is `bf16-mixed`; precision strings map directly to
   `torch.dtype` values in `train.py`.
+- Keep `channels_last` limited to CUDA. MPS backward currently fails with
+  `channels_last` for this model, so MPS should use the default contiguous
+  layout.
 - Preserve the model input contract: normalized grayscale tensors shaped
   `N x 1 x 64 x 64`.
 - The model returns raw logits. Apply sigmoid outside the model for

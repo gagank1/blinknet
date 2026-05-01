@@ -65,6 +65,9 @@ The default precision is `bf16-mixed`. Override it with:
 python train.py --precision 32-true
 ```
 
+`channels_last` is used only on CUDA. MPS uses the default contiguous layout
+because this model's MPS backward path currently fails with `channels_last`.
+
 Disable WandB for local smoke tests:
 
 ```bash
@@ -104,6 +107,9 @@ Use a full run only when you are ready to spend the time over the whole dataset.
 ```bash
 python train.py --epochs 1 --batch_size 32 --num_workers 0 --accelerator cpu --no_wandb
 ```
+
+When MPS or CUDA is available and training-loop code changes, also run a tiny
+accelerator-backed subset check rather than relying only on CPU validation.
 
 ## Export
 
