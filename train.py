@@ -120,13 +120,14 @@ def train_one_epoch(
 
     for x, y in progress:
         x = x.to(device, non_blocking=True)
-        x = x.to(memory_format=torch.channels_last)
-        y = y.to(device, non_blocking=True).float().view(-1)
+        if use_channels_last(device):
+            x = x.to(memory_format=torch.channels_last)
+        y = y.to(device, non_blocking=True).float().reshape(-1)
 
         optimizer.zero_grad(set_to_none=True)
 
         with autocast_context(device, precision):
-            logits = model(x).view(-1)
+            logits = model(x).reshape(-1)
             loss = F.binary_cross_entropy_with_logits(
                 logits,
                 y,
@@ -206,11 +207,12 @@ def evaluate(
 
     for x, y in loader:
         x = x.to(device, non_blocking=True)
-        x = x.to(memory_format=torch.channels_last)
-        y = y.to(device, non_blocking=True).float().view(-1)
+        if use_channels_last(device):
+            x = x.to(memory_format=torch.channels_last)
+        y = y.to(device, non_blocking=True).float().reshape(-1)
 
         with autocast_context(device, precision):
-            logits = model(x).view(-1)
+            logits = model(x).reshape(-1)
             loss = F.binary_cross_entropy_with_logits(
                 logits,
                 y,
@@ -435,7 +437,8 @@ def main() -> None:
 
         model = BlinkNetIR(attention=args.attention, expand=args.expand)
         model.to(device)
-        model.to(memory_format=torch.channels_last)
+        if use_channels_last(device):
+            model.to(memory_format=torch.channels_last)
 
         if args.ckpt:
             load_checkpoint(model, Path(args.ckpt), device)
@@ -840,6 +843,11 @@ def resolve_precision(precision: str, device: torch.device) -> str:
     if device.type == "cpu" and precision == "16-mixed":
         return "32-true"
     return precision
+
+
+def use_channels_last(device: torch.device) -> bool:
+    # MPS backward currently fails on channels-last tensors for this model.
+    return device.type == "cuda"
 
 
 def autocast_context(device: torch.device, precision: str):

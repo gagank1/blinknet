@@ -25,7 +25,7 @@ class SEBlock(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, c, _, _ = x.shape
         y = x.mean(dim=(2, 3))
-        y = self.fc(y).view(b, c, 1, 1)
+        y = self.fc(y).reshape(b, c, 1, 1)
         return x * y
 
 

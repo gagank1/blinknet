@@ -102,6 +102,10 @@ If dataset behavior, transforms, cropping, metrics, or the training loop changed
 also run a tiny train/eval pass or one short epoch as appropriate. Mention any
 validation that was not run.
 
+If MPS or CUDA is available and training code changed, also run a tiny
+accelerator-backed training pass over a small subset. Do not rely only on CPU
+checks for training-loop changes.
+
 ## Generated And Ignored Files
 
 Do not edit or commit generated/local artifacts:
