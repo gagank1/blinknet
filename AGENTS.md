@@ -52,8 +52,13 @@ If `.venv` is unavailable, use the active Python environment after installing
   `train.py`.
 - WandB is the default experiment tracker for training. Keep it optional via
   `--no_wandb` / `--wandb_mode disabled`, and do not manually read or print API
-  keys.
+  keys. Include loss/metric logging plus basic performance metrics such as step
+  time and samples per second when touching training. Metrics that force device
+  synchronization must be gated behind `--heavy_metrics_freq`; `0` disables
+  them.
 - Keep the `tqdm` progress bar optional via `--no_progress`.
+- Default precision is `bf16-mixed`; precision strings map directly to
+  `torch.dtype` values in `train.py`.
 - Preserve the model input contract: normalized grayscale tensors shaped
   `N x 1 x 64 x 64`.
 - The model returns raw logits. Apply sigmoid outside the model for

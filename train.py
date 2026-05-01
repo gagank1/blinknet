@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import logging
 import random
+import time
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +19,11 @@ from data import create_dataloaders
 from model import BlinkNetIR
 
 LOGGER = logging.getLogger("blinknet")
+PRECISION_DTYPES = {
+    "32-true": torch.float32,
+    "16-mixed": torch.float16,
+    "bf16-mixed": torch.bfloat16,
+}
 
 
 class TqdmLoggingHandler(logging.StreamHandler):
@@ -91,7 +96,7 @@ def train_one_epoch(
     optimizer: torch.optim.Optimizer,
     scaler: torch.amp.GradScaler,
     device: torch.device,
-    precision: str,
+    precision_dtype: torch.dtype,
     pos_weight: torch.Tensor,
     threshold: float,
     gradient_clip_val: float,
@@ -100,12 +105,14 @@ def train_one_epoch(
     global_step: int,
     total_train_steps: int,
     use_progress: bool,
+    heavy_metrics_freq: int,
     wandb_run: Any | None,
 ) -> tuple[float, dict[str, float], int]:
     model.train()
 
     total_loss = 0.0
     total_examples = 0
+    total_step_time = 0.0
     all_logits: list[torch.Tensor] = []
     all_targets: list[torch.Tensor] = []
 
@@ -119,6 +126,14 @@ def train_one_epoch(
     )
 
     for x, y in progress:
+        measure_heavy_metrics = (
+            heavy_metrics_freq > 0
+            and (global_step + 1) % heavy_metrics_freq == 0
+        )
+        if measure_heavy_metrics:
+            synchronize_device(device)
+        step_start = time.perf_counter()
+
         x = x.to(device, non_blocking=True)
         if use_channels_last(device):
             x = x.to(memory_format=torch.channels_last)
@@ -126,7 +141,11 @@ def train_one_epoch(
 
         optimizer.zero_grad(set_to_none=True)
 
-        with autocast_context(device, precision):
+        with torch.autocast(
+            device_type=device.type,
+            dtype=precision_dtype,
+            enabled=precision_dtype != torch.float32,
+        ):
             logits = model(x).view(-1)
             loss = F.binary_cross_entropy_with_logits(
                 logits,
@@ -147,16 +166,25 @@ def train_one_epoch(
                 nn.utils.clip_grad_norm_(model.parameters(), gradient_clip_val)
             optimizer.step()
 
+        loop_step_time = time.perf_counter() - step_start
+        heavy_step_time = None
+        if measure_heavy_metrics:
+            synchronize_device(device)
+            heavy_step_time = time.perf_counter() - step_start
+
         batch_size = x.size(0)
         step_loss = loss.detach().float().item()
         total_loss += step_loss * batch_size
         total_examples += batch_size
+        total_step_time += loop_step_time
         all_logits.append(logits.detach().float().cpu())
         all_targets.append(y.detach().float().cpu())
 
         global_step += 1
         running_loss = total_loss / max(1, total_examples)
         lr = optimizer.param_groups[0]["lr"]
+        samples_per_sec = batch_size / max(loop_step_time, 1e-12)
+        running_samples_per_sec = total_examples / max(total_step_time, 1e-12)
 
         if use_progress:
             progress.set_postfix(
@@ -164,19 +192,33 @@ def train_one_epoch(
                     "loss": f"{step_loss:.4f}",
                     "avg": f"{running_loss:.4f}",
                     "lr": f"{lr:.2e}",
+                    "sps": f"{samples_per_sec:.1f}",
                     "step": f"{global_step}/{total_train_steps}",
+                }
+            )
+
+        step_metrics = {
+            "train/step_loss": step_loss,
+            "train/running_loss": running_loss,
+            "train/lr": lr,
+            "train/epoch": epoch,
+            "perf/loop_step_time_sec": loop_step_time,
+            "perf/loop_samples_per_sec": samples_per_sec,
+            "perf/loop_running_samples_per_sec": running_samples_per_sec,
+            "global_step": global_step,
+        }
+        if heavy_step_time is not None:
+            step_metrics.update(
+                {
+                    "perf/heavy_step_time_sec": heavy_step_time,
+                    "perf/heavy_samples_per_sec": batch_size
+                    / max(heavy_step_time, 1e-12),
                 }
             )
 
         wandb_log(
             wandb_run,
-            {
-                "train/step_loss": step_loss,
-                "train/running_loss": running_loss,
-                "train/lr": lr,
-                "train/epoch": epoch,
-                "global_step": global_step,
-            },
+            step_metrics,
             step=global_step,
         )
 
@@ -194,7 +236,7 @@ def evaluate(
     model: nn.Module,
     loader: DataLoader,
     device: torch.device,
-    precision: str,
+    precision_dtype: torch.dtype,
     pos_weight: torch.Tensor,
     threshold: float,
 ) -> tuple[float, dict[str, float], float, float]:
@@ -211,7 +253,11 @@ def evaluate(
             x = x.to(memory_format=torch.channels_last)
         y = y.to(device, non_blocking=True).float().view(-1)
 
-        with autocast_context(device, precision):
+        with torch.autocast(
+            device_type=device.type,
+            dtype=precision_dtype,
+            enabled=precision_dtype != torch.float32,
+        ):
             logits = model(x).view(-1)
             loss = F.binary_cross_entropy_with_logits(
                 logits,
@@ -369,8 +415,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--accelerator", default="auto", choices=["auto", "cpu", "mps", "gpu"])
     parser.add_argument(
         "--precision",
-        default="auto",
-        help="auto, 32-true, 16-mixed, bf16-mixed",
+        choices=sorted(PRECISION_DTYPES),
+        default="bf16-mixed",
+        help="32-true, 16-mixed, bf16-mixed",
     )
     parser.add_argument("--gradient_clip_val", type=float, default=1.0)
 
@@ -382,6 +429,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--calibration_samples", type=int, default=1024)
     parser.add_argument("--log_level", default="INFO")
     parser.add_argument("--no_progress", action="store_true")
+    parser.add_argument(
+        "--heavy_metrics_freq",
+        type=int,
+        default=20,
+        help="Collect synchronized per-step perf metrics every N steps; 0 disables them.",
+    )
     parser.add_argument(
         "--wandb_mode",
         choices=["online", "offline", "disabled"],
@@ -398,16 +451,23 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     setup_logging(args)
+    if args.heavy_metrics_freq < 0:
+        raise ValueError("--heavy_metrics_freq must be non-negative")
     set_seed(args.seed)
     torch.set_float32_matmul_precision("medium")
 
     device = resolve_device(args.accelerator)
-    precision = resolve_precision(args.precision, device)
+    precision_dtype = PRECISION_DTYPES[args.precision]
     pin_memory = device.type == "cuda"
     wandb_run = None
 
     try:
-        LOGGER.info("[setup] device=%s precision=%s", device, precision)
+        LOGGER.info(
+            "[setup] device=%s precision=%s dtype=%s",
+            device,
+            args.precision,
+            precision_dtype,
+        )
         loaders = create_dataloaders(
             data_root=args.data_root,
             img_size=args.img_size,
@@ -433,7 +493,7 @@ def main() -> None:
             len(loaders.test_dataset) if loaders.test_dataset is not None else 0,
         )
 
-        wandb_run = init_wandb(args, loaders, device, precision)
+        wandb_run = init_wandb(args, loaders, device, args.precision, precision_dtype)
 
         model = BlinkNetIR(attention=args.attention, expand=args.expand)
         model.to(device)
@@ -455,7 +515,7 @@ def main() -> None:
         )
         scaler = torch.amp.GradScaler(
             "cuda",
-            enabled=(device.type == "cuda" and precision == "16-mixed"),
+            enabled=(device.type == "cuda" and precision_dtype == torch.float16),
         )
 
         best_path: Path | None = None
@@ -470,7 +530,7 @@ def main() -> None:
                 scheduler=scheduler,
                 scaler=scaler,
                 device=device,
-                precision=precision,
+                precision_dtype=precision_dtype,
                 pos_weight=pos_weight,
                 threshold=args.threshold,
                 gradient_clip_val=args.gradient_clip_val,
@@ -478,6 +538,7 @@ def main() -> None:
                 checkpoint_dir=Path(args.checkpoint_dir),
                 args=vars(args),
                 use_progress=not args.no_progress,
+                heavy_metrics_freq=args.heavy_metrics_freq,
                 wandb_run=wandb_run,
             )
 
@@ -496,7 +557,7 @@ def main() -> None:
                 model=model,
                 loader=loaders.test,
                 device=device,
-                precision=precision,
+                precision_dtype=precision_dtype,
                 pos_weight=pos_weight,
                 threshold=args.threshold,
             )
@@ -552,7 +613,7 @@ def train(
     scheduler: torch.optim.lr_scheduler.LRScheduler,
     scaler: torch.amp.GradScaler,
     device: torch.device,
-    precision: str,
+    precision_dtype: torch.dtype,
     pos_weight: torch.Tensor,
     threshold: float,
     gradient_clip_val: float,
@@ -560,6 +621,7 @@ def train(
     checkpoint_dir: Path,
     args: dict[str, Any],
     use_progress: bool,
+    heavy_metrics_freq: int,
     wandb_run: Any | None,
 ) -> tuple[Path | None, float, int | None, int]:
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -571,13 +633,15 @@ def train(
     total_train_steps = len(loaders.train) * epochs
 
     for epoch in range(1, epochs + 1):
+        epoch_start = time.perf_counter()
+        train_start = time.perf_counter()
         train_loss, train_metrics, global_step = train_one_epoch(
             model=model,
             loader=loaders.train,
             optimizer=optimizer,
             scaler=scaler,
             device=device,
-            precision=precision,
+            precision_dtype=precision_dtype,
             pos_weight=pos_weight,
             threshold=threshold,
             gradient_clip_val=gradient_clip_val,
@@ -586,24 +650,32 @@ def train(
             global_step=global_step,
             total_train_steps=total_train_steps,
             use_progress=use_progress,
+            heavy_metrics_freq=heavy_metrics_freq,
             wandb_run=wandb_run,
         )
+        train_time = time.perf_counter() - train_start
+        val_start = time.perf_counter()
         val_loss, val_metrics, val_best_f1, val_best_th = evaluate(
             model=model,
             loader=loaders.val,
             device=device,
-            precision=precision,
+            precision_dtype=precision_dtype,
             pos_weight=pos_weight,
             threshold=threshold,
         )
+        val_time = time.perf_counter() - val_start
         scheduler.step()
+        epoch_time = time.perf_counter() - epoch_start
+        train_samples_per_sec = len(loaders.train_dataset) / max(train_time, 1e-12)
+        val_samples_per_sec = len(loaders.val_dataset) / max(val_time, 1e-12)
 
         lr = optimizer.param_groups[0]["lr"]
         LOGGER.info(
             "[epoch %03d/%03d] lr=%.6g train_loss=%.4f "
             "train_acc=%.4f train_f1_closed=%.4f val_loss=%.4f "
             "val_acc=%.4f val_f1_closed=%.4f val_ap_closed=%.4f "
-            "val_best_f1=%.4f val_best_threshold=%.2f",
+            "val_best_f1=%.4f val_best_threshold=%.2f "
+            "train_time=%.2fs val_time=%.2fs train_samples_per_sec=%.1f",
             epoch,
             epochs,
             lr,
@@ -616,6 +688,9 @@ def train(
             val_metrics["ap_closed"],
             val_best_f1,
             val_best_th,
+            train_time,
+            val_time,
+            train_samples_per_sec,
         )
         wandb_log(
             wandb_run,
@@ -631,6 +706,11 @@ def train(
                 "val/best_threshold": val_best_th,
                 "train/lr": lr,
                 "train/epoch": epoch,
+                "perf/epoch_time_sec": epoch_time,
+                "perf/train_time_sec": train_time,
+                "perf/val_time_sec": val_time,
+                "perf/train_samples_per_sec": train_samples_per_sec,
+                "perf/val_samples_per_sec": val_samples_per_sec,
                 "global_step": global_step,
             },
             step=global_step,
@@ -725,6 +805,7 @@ def init_wandb(
     loaders: Any,
     device: torch.device,
     precision: str,
+    precision_dtype: torch.dtype,
 ) -> Any | None:
     mode = "disabled" if args.no_wandb else args.wandb_mode
     if mode == "disabled":
@@ -751,6 +832,7 @@ def init_wandb(
             ),
             "device": str(device),
             "precision_resolved": precision,
+            "precision_dtype": str(precision_dtype),
         }
     )
 
@@ -835,27 +917,16 @@ def resolve_device(accelerator: str) -> torch.device:
     return torch.device("cpu")
 
 
-def resolve_precision(precision: str, device: torch.device) -> str:
-    if precision == "auto":
-        return "16-mixed" if device.type == "cuda" else "32-true"
-    if precision not in ("32-true", "16-mixed", "bf16-mixed"):
-        raise ValueError("precision must be one of auto, 32-true, 16-mixed, bf16-mixed")
-    if device.type == "cpu" and precision == "16-mixed":
-        return "32-true"
-    return precision
-
-
 def use_channels_last(device: torch.device) -> bool:
     # MPS backward currently fails on channels-last tensors for this model.
     return device.type == "cuda"
 
 
-def autocast_context(device: torch.device, precision: str):
-    if precision == "16-mixed" and device.type in ("cuda", "mps"):
-        return torch.autocast(device_type=device.type, dtype=torch.float16)
-    if precision == "bf16-mixed" and device.type in ("cuda", "cpu", "mps"):
-        return torch.autocast(device_type=device.type, dtype=torch.bfloat16)
-    return contextlib.nullcontext()
+def synchronize_device(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    elif device.type == "mps":
+        torch.mps.synchronize()
 
 
 def set_seed(seed: int) -> None:

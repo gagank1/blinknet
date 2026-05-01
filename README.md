@@ -52,8 +52,18 @@ Checkpoints are written to `checkpoints/`.
 
 Training logs to the console with Python logging and shows a per-epoch `tqdm`
 progress bar with the current batch step, total training steps, current loss,
-running loss, and learning rate. WandB is enabled by default with project
-`blinknet`; it uses your existing WandB login or environment variables.
+running loss, learning rate, and samples per second. WandB is enabled by default
+with project `blinknet`; it uses your existing WandB login or environment
+variables. WandB also tracks step time, per-step throughput, train/validation
+wall time, and train/validation samples per second. Synchronized per-step
+accelerator timing is collected every 20 steps by default; disable it with
+`--heavy_metrics_freq 0` or change the interval with `--heavy_metrics_freq N`.
+
+The default precision is `bf16-mixed`. Override it with:
+
+```bash
+python train.py --precision 32-true
+```
 
 Disable WandB for local smoke tests:
 
