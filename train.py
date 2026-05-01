@@ -36,8 +36,8 @@ def binary_metrics_from_logits(
     targets: torch.Tensor,
     threshold: float = 0.5,
 ) -> dict[str, float]:
-    logits = logits.detach().float().cpu().flatten()
-    targets = targets.detach().float().cpu().flatten()
+    logits = logits.detach().float().cpu().view(-1)
+    targets = targets.detach().float().cpu().view(-1)
 
     probs = torch.sigmoid(logits)
     preds = (probs >= threshold).float()
@@ -122,12 +122,12 @@ def train_one_epoch(
         x = x.to(device, non_blocking=True)
         if use_channels_last(device):
             x = x.to(memory_format=torch.channels_last)
-        y = y.to(device, non_blocking=True).float().reshape(-1)
+        y = y.to(device, non_blocking=True).float().view(-1)
 
         optimizer.zero_grad(set_to_none=True)
 
         with autocast_context(device, precision):
-            logits = model(x).reshape(-1)
+            logits = model(x).view(-1)
             loss = F.binary_cross_entropy_with_logits(
                 logits,
                 y,
@@ -209,10 +209,10 @@ def evaluate(
         x = x.to(device, non_blocking=True)
         if use_channels_last(device):
             x = x.to(memory_format=torch.channels_last)
-        y = y.to(device, non_blocking=True).float().reshape(-1)
+        y = y.to(device, non_blocking=True).float().view(-1)
 
         with autocast_context(device, precision):
-            logits = model(x).reshape(-1)
+            logits = model(x).view(-1)
             loss = F.binary_cross_entropy_with_logits(
                 logits,
                 y,

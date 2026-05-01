@@ -25,7 +25,7 @@ class SEBlock(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, c, _, _ = x.shape
         y = x.mean(dim=(2, 3))
-        y = self.fc(y).reshape(b, c, 1, 1)
+        y = self.fc(y).view(b, c, 1, 1)
         return x * y
 
 
@@ -145,5 +145,5 @@ class BlinkNetIR(nn.Module):
         x = self.stem(x)
         x = self.blocks(x)
         x = self.attn(x)
-        x = self.pool(x).flatten(1)
+        x = self.pool(x).view(x.size(0), -1)
         return self.fc(x).squeeze(1)
