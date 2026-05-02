@@ -26,7 +26,7 @@ Use the local virtual environment when available:
 
 ```bash
 .venv/bin/python -m py_compile train.py model.py data.py
-.venv/bin/python train.py --epochs 0 --num_workers 0 --batch_size 8 --accelerator cpu --no_wandb
+.venv/bin/python train.py --epochs 0 --num_workers 0 --batch_size 8 --accelerator cpu --no_wandb --test_fraction 0.0
 ```
 
 Typical training command:
@@ -35,7 +35,7 @@ Typical training command:
 .venv/bin/python train.py \
   --data_root datasets/mlodawski_closed-open-eyes \
   --dataset_format mlodawski \
-  --epochs 25 \
+  --epochs 10 \
   --batch_size 256
 ```
 
@@ -44,6 +44,10 @@ If `.venv` is unavailable, use the active Python environment after installing
 
 ## Architecture Guidance
 
+- This repo favors KISS over DRY. Prefer direct, readable code over helper
+  layers, wrapper types, and speculative extension points.
+- Do not add abstractions, defensive branches, validation helpers, or generic
+  plumbing unless the current requested behavior needs them.
 - Keep training PyTorch-native. Do not introduce PyTorch Lightning unless the
   user explicitly asks for it.
 - Keep model definitions in `model.py`.
@@ -57,11 +61,13 @@ If `.venv` is unavailable, use the active Python environment after installing
   synchronization must be gated behind `--heavy_metrics_freq`; `0` disables
   them.
 - Keep the `tqdm` progress bar optional via `--no_progress`.
-- Default precision is `bf16-mixed`; precision strings map directly to
+- Default precision is `32-true`; precision strings map directly to
   `torch.dtype` values in `train.py`.
 - Keep `channels_last` limited to CUDA. MPS backward currently fails with
   `channels_last` for this model, so MPS should use the default contiguous
   layout.
+- Keep non-blocking tensor transfers limited to CUDA. MPS label transfers have
+  shown corruption with `non_blocking=True` in this training loop.
 - Preserve the model input contract: normalized grayscale tensors shaped
   `N x 1 x 64 x 64`.
 - The model returns raw logits. Apply sigmoid outside the model for
@@ -103,7 +109,7 @@ Before handing off code changes, run:
 
 ```bash
 .venv/bin/python -m py_compile train.py model.py data.py
-.venv/bin/python train.py --epochs 0 --num_workers 0 --batch_size 8 --accelerator cpu --no_wandb
+.venv/bin/python train.py --epochs 0 --num_workers 0 --batch_size 8 --accelerator cpu --no_wandb --test_fraction 0.0
 ```
 
 If dataset behavior, transforms, cropping, metrics, or the training loop changed,

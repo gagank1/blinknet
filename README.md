@@ -43,7 +43,7 @@ examples by cropping the left and right eye boxes, resizing each crop to
 python train.py \
   --data_root datasets/mlodawski_closed-open-eyes \
   --dataset_format mlodawski \
-  --epochs 25 \
+  --epochs 10 \
   --batch_size 256
 ```
 
@@ -59,10 +59,10 @@ wall time, and train/validation samples per second. Synchronized per-step
 accelerator timing is collected every 20 steps by default; disable it with
 `--heavy_metrics_freq 0` or change the interval with `--heavy_metrics_freq N`.
 
-The default precision is `bf16-mixed`. Override it with:
+The default precision is `32-true`. Override it with:
 
 ```bash
-python train.py --precision 32-true
+python train.py --precision bf16-mixed
 ```
 
 `channels_last` is used only on CUDA. MPS uses the default contiguous layout
@@ -86,10 +86,11 @@ Disable the progress bar when capturing logs:
 python train.py --no_progress
 ```
 
-To keep a separate test split, set `--test_fraction`, for example:
+By default, the parquet dataset is split into 90% train, 5% validation, and 5%
+test. Override the split fractions when needed:
 
 ```bash
-python train.py --test_fraction 0.05
+python train.py --val_fraction 0.10 --test_fraction 0.0
 ```
 
 ## Validation
@@ -98,7 +99,7 @@ Compile the Python files and run a quick loader smoke test without training:
 
 ```bash
 python -m py_compile train.py model.py data.py
-python train.py --epochs 0 --num_workers 0 --batch_size 8 --accelerator cpu --no_wandb
+python train.py --epochs 0 --num_workers 0 --batch_size 8 --accelerator cpu --no_wandb --test_fraction 0.0
 ```
 
 For a tiny end-to-end training check, run a short CPU pass with a small batch.
