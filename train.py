@@ -259,17 +259,35 @@ def export_onnx(model: nn.Module, out_path: Path, img_size: int) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     model = model.eval().cpu()
     model.to(dtype=torch.float32, memory_format=torch.contiguous_format)
-    dummy = torch.randn(1, 1, img_size, img_size, dtype=torch.float32).contiguous()
+    dummy = torch.randn(2, 1, img_size, img_size, dtype=torch.float32)
     torch.onnx.export(
         model,
         dummy,
         str(out_path),
         input_names=["input"],
         output_names=["logit"],
-        opset_version=17,
-        do_constant_folding=True,
+        opset_version=18,
+        dynamo=True,
+        dynamic_shapes=({0: torch.export.Dim("batch")},),
+        external_data=False,
     )
     log.info("[export] FP32 ONNX written to: %s", out_path)
+
+
+def export_fp16_onnx(fp32_path: Path, out_path: Path) -> None:
+    import onnx
+    from onnxscript import ir
+    from onnxruntime.transformers.float16 import convert_float_to_float16
+
+    fp16 = convert_float_to_float16(onnx.load(fp32_path), keep_io_types=True)
+    # The converter appends the input cast after the nodes that depend on it.
+    converted = ir.serde.deserialize_model(fp16)
+    converted.graph.sort()
+    fp16 = ir.serde.serialize_model(converted)
+    onnx.checker.check_model(fp16, full_check=True)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    onnx.save(fp16, out_path)
+    log.info("[export] FP16 ONNX with float32 input and output written to: %s", out_path)
 
 
 class CalibrationReader:
@@ -295,6 +313,8 @@ def quantize_onnx_static(
     int8_path: Path,
     calibration_dataset: Dataset,
     calibration_samples: int,
+    activation_dtype: str = "int8",
+    weight_dtype: str = "int8",
 ) -> None:
     from onnxruntime.quantization import (
         CalibrationMethod,
@@ -323,12 +343,12 @@ def quantize_onnx_static(
         model_output=str(int8_path),
         calibration_data_reader=CalibrationReader(calibration_dataset, calibration_samples),
         quant_format=QuantFormat.QDQ,
-        activation_type=QuantType.QInt8,
-        weight_type=QuantType.QInt8,
+        activation_type=QuantType.QUInt8 if activation_dtype == "uint8" else QuantType.QInt8,
+        weight_type=QuantType.QUInt8 if weight_dtype == "uint8" else QuantType.QInt8,
         calibrate_method=CalibrationMethod.MinMax,
         per_channel=True,
     )
-    log.info("[quant] INT8 QDQ ONNX written to: %s", int8_path)
+    log.info("[quant] QDQ ONNX (%s activations, %s weights) written to: %s", activation_dtype, weight_dtype, int8_path)
 
 
 def parse_args() -> argparse.Namespace:
@@ -360,7 +380,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ckpt", default=None)
     parser.add_argument("--checkpoint_dir", default="checkpoints")
     parser.add_argument("--export_onnx", default=None)
+    parser.add_argument("--export_fp16", default=None, help="FP16 ONNX path with float32 input and output")
     parser.add_argument("--quantize_int8", action="store_true")
+    parser.add_argument("--int8_activation", choices=["int8", "uint8"], default="int8")
+    parser.add_argument("--int8_weight", choices=["int8", "uint8"], default="int8")
     parser.add_argument("--int8_out", default="artifacts/blink_int8_qdq.onnx")
     parser.add_argument("--calibration_samples", type=int, default=1024)
     parser.add_argument("--log_level", default="INFO")
@@ -404,7 +427,6 @@ def main() -> None:
         raise ValueError("--heavy_metrics_freq must be non-negative")
 
     set_seed(args.seed)
-    torch.set_float32_matmul_precision("medium")
 
     if args.accelerator == "gpu":
         device = torch.device("cuda")
@@ -661,15 +683,19 @@ def main() -> None:
         if args.export_onnx:
             export_path = Path(args.export_onnx)
             export_onnx(model, export_path, args.img_size)
+            if args.export_fp16:
+                export_fp16_onnx(export_path, Path(args.export_fp16))
             if args.quantize_int8:
                 quantize_onnx_static(
                     fp32_path=export_path,
                     int8_path=Path(args.int8_out),
                     calibration_dataset=loaders.val_dataset,
                     calibration_samples=args.calibration_samples,
+                    activation_dtype=args.int8_activation,
+                    weight_dtype=args.int8_weight,
                 )
-        elif args.quantize_int8:
-            raise ValueError("--quantize_int8 requires --export_onnx")
+        elif args.quantize_int8 or args.export_fp16:
+            raise ValueError("--quantize_int8 and --export_fp16 require --export_onnx")
     finally:
         if wandb_run is not None:
             wandb_run.finish()

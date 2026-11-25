@@ -8,4 +8,6 @@ opencv-python
 wandb
 pyarrow
 tqdm
+onnx
+onnxscript
 onnxruntime

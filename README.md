@@ -3,6 +3,9 @@
 A tiny CNN inspired by MobileNet v2/v3. Designed to run ultra-low latency
 real-time blink detection on mobile device CPUs.
 
+See [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md) for the Flappy Nerd game goals,
+deployment measurements, and model decisions.
+
 ## Project Layout
 
 - `model.py`: BlinkNet architecture.
@@ -114,10 +117,32 @@ accelerator-backed subset check rather than relying only on CPU validation.
 
 ## Export
 
-ONNX export is optional:
+Flappy Nerd ships the FP32 ONNX export from checkpoint `blink-epoch001-val_best_f10.9942.pt`.
+The game passes both eyes in one batch to single-threaded ONNX Runtime Web WASM.
+To export a checkpoint without training, run
 
 ```bash
-python train.py --ckpt checkpoints/example.pt --export_onnx artifacts/blink_fp32.onnx
+.venv/bin/python train.py --ckpt checkpoints/blink-epoch001-val_best_f10.9942.pt \
+  --epochs 0 --accelerator cpu --no_wandb --test_fraction 0 \
+  --export_onnx artifacts/blinknet-fp32.onnx
 ```
 
-INT8 ONNX quantization additionally requires `onnxruntime`.
+For a CPU WASM comparison, export FP32 and calibrated unsigned-activation,
+signed-weight models from the same checkpoint:
+
+```bash
+.venv/bin/python train.py --ckpt checkpoints/example.pt --epochs 0 --accelerator cpu --no_wandb \
+  --export_onnx artifacts/blinknet-fp32.onnx --quantize_int8 --int8_activation uint8 \
+  --int8_out artifacts/blinknet-u8s8.onnx
+```
+
+The ONNX models accept float32 `N × 1 × 64 × 64` inputs and return `N` raw
+logits. The quantized model uses validation crops for calibration and preserves
+the float32 input and output interface. Omit `--int8_activation uint8` to export
+with signed activations.
+
+Pass `--export_fp16 artifacts/blinknet-fp16.onnx` alongside `--export_onnx` to
+also write an FP16 model with float32 input and output. For the 8-bit matrix, use
+`--int8_activation uint8 --int8_weight int8` for U8S8, `--int8_activation int8
+--int8_weight int8` for S8S8, and `--int8_activation uint8 --int8_weight uint8`
+for U8U8. Choose a distinct `--int8_out` path for each pair.
