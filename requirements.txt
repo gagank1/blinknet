@@ -1,10 +1,8 @@
-torch
+torch>=2.13
 torchvision
-torchao
-transformers
-datasets
-timm
-opencv-python
+numpy
+Pillow>=13
+datasets>=5.0.1
 wandb
 pyarrow
 tqdm

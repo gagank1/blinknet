@@ -6,4 +6,15 @@ __pycache__/
 checkpoints/
 artifacts/
 wandb/
+*.pt
+*.pth
+*.onnx
+*.onnx.data
+*.parquet
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.netrc
 .DS_Store

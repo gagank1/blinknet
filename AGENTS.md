@@ -8,9 +8,8 @@ BlinkNet is a small PyTorch eye-state classifier intended for low-latency blink
 detection. Keep the maintained code in the repository root unless a future
 package layout is explicitly requested.
 
-For broader game goals and conversation history, see
-[PROJECT_CONTEXT.md](PROJECT_CONTEXT.md). It distinguishes current behavior,
-proposed integration work, and retired approaches.
+For model design, browser integration, performance measurements, and
+evaluation limits, see [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md).
 
 ## Repository Map
 

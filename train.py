@@ -260,17 +260,19 @@ def export_onnx(model: nn.Module, out_path: Path, img_size: int) -> None:
     model = model.eval().cpu()
     model.to(dtype=torch.float32, memory_format=torch.contiguous_format)
     dummy = torch.randn(2, 1, img_size, img_size, dtype=torch.float32)
-    torch.onnx.export(
+    program = torch.onnx.export(
         model,
         dummy,
-        str(out_path),
         input_names=["input"],
         output_names=["logit"],
         opset_version=18,
         dynamo=True,
         dynamic_shapes=({0: torch.export.Dim("batch")},),
-        external_data=False,
     )
+    # PyTorch records absolute paths to the checkout and virtualenv in each trace.
+    for node in program.model.graph:
+        node.metadata_props.pop("pkg.torch.onnx.stack_trace", None)
+    program.save(out_path, external_data=False)
     log.info("[export] FP32 ONNX written to: %s", out_path)
 
 
