@@ -1,6 +1,6 @@
 # BlinkNet design and evaluation
 
-[Blinky Bird](https://bird.kaushikcodes.com/) runs face detection, eye classification, and blink detection in the browser. The goal is to translate a blink into a flap with low latency on a phone. The [game implementation and Safari measurements](https://github.com/gagank1/Flappy-Nerd/tree/master/web-pixi#iphone-camera-findings) describe the complete pipeline.
+[Blinky Bird](https://bird.kaushikcodes.com/) runs face detection, eye classification, and blink detection in the browser. The goal is to translate a blink into a flap with low latency on a phone. The [game implementation and Safari measurements](https://github.com/gagank1/Flappy-Nerd/tree/main/web-pixi#iphone-camera-findings) describe the complete pipeline.
 
 ## Model architecture
 
@@ -16,13 +16,13 @@ Training uses binary cross-entropy with logits and optional positive-class weigh
 
 Training adds random flips, small affine transforms, brightness and contrast changes, blur, and random erasing. Evaluation uses deterministic preprocessing.
 
-BlazeFace supplies eye centers in the browser. Across 5,200 sampled annotations, the median ratio of eye width to inter-eye distance was 0.434. The [browser cropper](https://github.com/gagank1/Flappy-Nerd/blob/master/web-pixi/src/eye-crop.ts) uses that ratio to estimate eye width and applies the same 32-pixel floor and 2.4× expansion. The [browser tests](https://github.com/gagank1/Flappy-Nerd/blob/master/web-pixi/tests/blink.spec.ts) compare the normalized tensors with Python reference values, including crops at image boundaries.
+BlazeFace supplies eye centers in the browser. Across 5,200 sampled annotations, the median ratio of eye width to inter-eye distance was 0.434. The [browser cropper](https://github.com/gagank1/Flappy-Nerd/blob/main/web-pixi/src/eye-crop.ts) uses that ratio to estimate eye width and applies the same 32-pixel floor and 2.4× expansion. The [browser tests](https://github.com/gagank1/Flappy-Nerd/blob/main/web-pixi/tests/blink.spec.ts) compare the normalized tensors with Python reference values, including crops at image boundaries.
 
 ## Turning eye scores into a flap
 
 Both eyes must first have a closed probability below 0.30. A fresh frame with both probabilities at or above 0.925 triggers one flap. Another flap requires reopening both eyes and waiting out a 250 ms cooldown. Tracking loss or a gap longer than 150 ms disarms the detector.
 
-The [blink gate](https://github.com/gagank1/Flappy-Nerd/blob/master/web-pixi/src/blink.ts) uses a higher threshold than the default 0.50 used for per-eye evaluation. A false positive in the game can end a run.
+The [blink gate](https://github.com/gagank1/Flappy-Nerd/blob/main/web-pixi/src/blink.ts) uses a higher threshold than the default 0.50 used for per-eye evaluation. A false positive in the game can end a run.
 
 ## Why the game ships FP32 WASM
 

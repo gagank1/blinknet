@@ -2,13 +2,13 @@
 
 BlinkNet is a **34,097-parameter PyTorch model** that estimates whether an eye is closed. It powers [Blinky Bird](https://bird.kaushikcodes.com/), a browser game you control by blinking.
 
-[Play the game](https://bird.kaushikcodes.com/) · [Game source](https://github.com/gagank1/Flappy-Nerd) · [Trained ONNX model](https://github.com/gagank1/Flappy-Nerd/blob/master/web-pixi/src/assets/blinknet-fp32.onnx) · [Design and benchmarks](PROJECT_CONTEXT.md)
+[Play the game](https://bird.kaushikcodes.com/) · [Game source](https://github.com/gagank1/Flappy-Nerd) · [Trained ONNX model](https://github.com/gagank1/Flappy-Nerd/blob/main/web-pixi/src/assets/blinknet-fp32.onnx) · [Design and benchmarks](PROJECT_CONTEXT.md)
 
 ## About the model
 
 The game has to find a face, crop both eyes, and decide whether to flap while the next camera frame is arriving. BlinkNet keeps the classification step small with five inverted residual blocks, depthwise convolutions, and global average pooling. The browser runs both eyes together on a single WebAssembly thread.
 
-In a [60 FPS Safari run on one iPhone](https://github.com/gagank1/Flappy-Nerd/tree/master/web-pixi#iphone-camera-findings), median classification time was **0.4 ms for both eyes**. Face localization took 6.1 ms. The game handles the timing of a blink separately so a sustained closure produces only one flap.
+In a [60 FPS Safari run on one iPhone](https://github.com/gagank1/Flappy-Nerd/tree/main/web-pixi#iphone-camera-findings), median classification time was **0.4 ms for both eyes**. Face localization took 6.1 ms. The game handles the timing of a blink separately so a sustained closure produces only one flap.
 
 | Interface | Value |
 | --- | --- |
@@ -17,7 +17,7 @@ In a [60 FPS Safari run on one iPhone](https://github.com/gagank1/Flappy-Nerd/tr
 | Output `logit` | One raw logit per eye, shape `N` |
 | Interpretation | `sigmoid(logit)` estimates the probability of a closed eye |
 
-The [browser implementation](https://github.com/gagank1/Flappy-Nerd/tree/master/web-pixi/src) handles face detection, cropping, and the transition from open to closed eyes. This repository contains the [model](model.py), [data pipeline](data.py), and [training and export script](train.py).
+The [browser implementation](https://github.com/gagank1/Flappy-Nerd/tree/main/web-pixi/src) handles face detection, cropping, and the transition from open to closed eyes. This repository contains the [model](model.py), [data pipeline](data.py), and [training and export script](train.py).
 
 ## Quick start
 
@@ -38,7 +38,7 @@ print(logits.shape)  # torch.Size([2])
 PY
 ```
 
-This checks the architecture with random weights. To try the trained classifier immediately, [play Blinky Bird](https://bird.kaushikcodes.com/) or use the [FP32 export](https://github.com/gagank1/Flappy-Nerd/blob/master/web-pixi/src/assets/blinknet-fp32.onnx) with ONNX Runtime.
+This checks the architecture with random weights. To try the trained classifier immediately, [play Blinky Bird](https://bird.kaushikcodes.com/) or use the [FP32 export](https://github.com/gagank1/Flappy-Nerd/blob/main/web-pixi/src/assets/blinknet-fp32.onnx) with ONNX Runtime.
 
 ## Training data
 
